@@ -1,7 +1,9 @@
--- Dar3x Client | part1_core.lua (v0.6.2)
+-- Dar3x Client | part1_core.lua (v0.8.0)
 --[[
 	Ядро: тема (3 цвета), матовое стеклянное меню, звёздное поле, вкладки в две колонки,
 	док (Modules / Settings), iOS-полоска для открытия и закрытия.
+	Открытие и закрытие как у iPhone: окно вырастает из полоски внизу, как приложение из иконки
+	(пружинная анимация, которую можно прервать на лету).
 
 	API для остальных частей (part2, part3, ...):
 		local D = _G.Dar3xClient
@@ -10,6 +12,9 @@
 		tab:AddButton("Do something", function() end, "Описание (необязательно)")
 		D.Flags["Visuals.Rain"]  -- текущее состояние
 		D.SetTheme("Mono" | "BlackPurple" | "WhitePurple")
+		D.Settings:AddToggle("Название", true, function(on) end, "Описание")  -- строка в Settings
+		D.Paint(inst, function(T) return { BackgroundColor3 = T.Bg } end)  -- перекраска темой
+		D.Gui  -- корневой ScreenGui клиента (Destroying срабатывает при выгрузке)
 	Старт меню делает загрузчик: _G.Dar3xClient.Start()
 ]]
 
@@ -28,7 +33,7 @@ if _G.Dar3xClient and _G.Dar3xClient.Destroy then
 end
 
 local Dar3x = {
-	Version = "0.6.2",
+	Version = "0.8.0",
 	Flags = {},
 	Tabs = {},
 	Connections = {},
@@ -345,8 +350,9 @@ if workspace.CurrentCamera then
 	Connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), Fit)
 end
 
-local Shell = New("Frame", {
-	Name = "Shell",
+-- Mover переносит окно к полоске внизу, Shell с UIScale растит его вместе со всем содержимым
+local Mover = New("Frame", {
+	Name = "Mover",
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromScale(1, 1),
@@ -354,13 +360,24 @@ local Shell = New("Frame", {
 	Parent = Scaler,
 })
 
+local Shell = New("Frame", {
+	Name = "Shell",
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Parent = Mover,
+})
+local ZoomScale = New("UIScale", { Scale = 0.1, Parent = Shell })
+
+local WindowCorner = Corner(WIN_RADIUS)
 local Window = New("CanvasGroup", {
 	Name = "Window",
 	Size = UDim2.fromScale(1, 1),
 	BackgroundTransparency = 1,
 	GroupTransparency = 1,
 	Parent = Shell,
-}, { Corner(WIN_RADIUS) })
+}, { WindowCorner })
 
 -- фон окна (цвет меняется темой), сверху мягкая тень снизу и цветные свечения
 local Bg = New("Frame", {
@@ -569,12 +586,13 @@ Connect(RunService.RenderStepped, function(dt)
 end)
 
 -- контур со змейкой
+local OutlineCorner = Corner(WIN_RADIUS)
 local Outline = New("Frame", {
 	Name = "Outline",
 	Size = UDim2.fromScale(1, 1),
 	BackgroundTransparency = 1,
 	Parent = Shell,
-}, { Corner(WIN_RADIUS) })
+}, { OutlineCorner })
 local OutlineStroke = SnakeBorder(Outline, 2, 3.2)
 OutlineStroke.Transparency = 1
 local SnakeGrad = OutlineStroke:FindFirstChildOfClass("UIGradient")
@@ -585,13 +603,21 @@ end, true)
 ----------------------------------------------------------------
 -- Шапка, контент, док
 ----------------------------------------------------------------
+-- слой с интерфейсом: сначала появляется фон окна, потом содержимое
+local ContentLayer = New("CanvasGroup", {
+	Name = "ContentLayer",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	GroupTransparency = 1,
+	Parent = Window,
+})
+
 local Header = New("Frame", {
 	Name = "Header",
 	Size = UDim2.new(1, 0, 0, 48),
 	BackgroundTransparency = 1,
-	Parent = Window,
+	Parent = ContentLayer,
 })
-MakeDraggable(Header, Root)
 
 local TabBar = New("CanvasGroup", {
 	Name = "TabBar",
@@ -615,7 +641,7 @@ local Content = New("Frame", {
 	Size = UDim2.new(1, -48, 1, -120),
 	BackgroundTransparency = 1,
 	ClipsDescendants = true,
-	Parent = Window,
+	Parent = ContentLayer,
 })
 
 local function NewHolder(parent)
@@ -674,7 +700,7 @@ local Dock = New("Frame", {
 	Size = UDim2.fromOffset(SLOT * 2, 52),
 	BackgroundTransparency = 0.25,
 	BorderSizePixel = 0,
-	Parent = Window,
+	Parent = ContentLayer,
 }, { Corner(26), DockStroke })
 Paint(Dock, function(T)
 	return { BackgroundColor3 = T.DockBg }
@@ -1175,9 +1201,11 @@ Settings:AddToggle("Background blur", true, function()
 		ApplyProgress(Prog.Value)
 	end
 end, "Размытие игры за меню")
-Settings:AddButton("Unload Dar3x", function()
-	Dar3x.Destroy()
-end, "Полностью выгрузить клиент")
+
+-- доступ для других частей (part2, part3, ...)
+Dar3x.Settings = Settings
+Dar3x.Paint = Paint
+Dar3x.Gui = Gui
 
 ----------------------------------------------------------------
 -- Полоска внизу (iOS-система): тап открывает/закрывает меню
@@ -1211,20 +1239,41 @@ Tween(Bar, 0.8, { BackgroundTransparency = BAR_IDLE })
 
 local Blur
 
--- p = 0 меню закрыто, p = 1 открыто; меню растёт из чуть меньшего размера
-ApplyProgress = function(p)
-	Root.Visible = p > 0.002
-	Outline.Visible = p > 0.02
-	Shell.Size = UDim2.fromScale(0.923 + 0.077 * p, 0.855 + 0.145 * p)
-	Window.GroupTransparency = 1 - math.clamp(p * 1.4, 0, 1)
-	OutlineStroke.Transparency = 1 - math.clamp((p - 0.15) / 0.85, 0, 1)
+-- Анимация как у iPhone: окно вырастает из полоски внизу, как приложение из иконки.
+-- p = 0 закрыто, p = 1 открыто. Движением p управляет пружина (SpringTo ниже).
+local ZOOM0 = 0.1 -- с какого размера окно начинает расти
 
-	local want = p > 0.002 and Dar3x.Flags["Settings.Background blur"]
+local function Smooth(x)
+	x = math.clamp(x, 0, 1)
+	return x * x * (3 - 2 * x)
+end
+
+ApplyProgress = function(p)
+	local pc = math.clamp(p, 0, 1)
+	Root.Visible = p > 0.002
+	Outline.Visible = pc > 0.02
+
+	-- размер и положение: от полоски внизу экрана к центру
+	ZoomScale.Scale = math.max(ZOOM0 + (1 - ZOOM0) * p, 0.02)
+	local dy = (Gui.AbsoluteSize.Y / 2 - 12) / UIScale.Scale
+	Mover.Position = UDim2.new(0.5, 0, 0.5, dy * (1 - p))
+
+	-- скругление: у маленького окна почти круглое, у большого обычное
+	local radius = WIN_RADIUS + (1 - pc) * 160
+	WindowCorner.CornerRadius = UDim.new(0, radius)
+	OutlineCorner.CornerRadius = UDim.new(0, radius)
+
+	-- сначала появляется фон окна, потом содержимое (при закрытии наоборот)
+	Window.GroupTransparency = 1 - Smooth(pc / 0.22)
+	ContentLayer.GroupTransparency = 1 - Smooth((pc - 0.3) / 0.45)
+	OutlineStroke.Transparency = 1 - Smooth((pc - 0.15) / 0.85)
+
+	local want = pc > 0.002 and Dar3x.Flags["Settings.Background blur"]
 	if want then
 		if not Blur then
 			Blur = New("BlurEffect", { Name = "Dar3xBlur", Size = 0, Parent = Lighting })
 		end
-		Blur.Size = 18 * p
+		Blur.Size = 18 * pc
 	elseif Blur then
 		Blur:Destroy()
 		Blur = nil
@@ -1236,42 +1285,55 @@ Prog.Value = 0
 Connect(Prog.Changed, ApplyProgress)
 ApplyProgress(0)
 
-local ProgTween
-local animating = false
+-- пружина, как в iOS: плавно, без рывков, и анимацию можно прервать на лету
+local spring = { x = 0, v = 0, target = 0, k = 0, c = 0 }
+local springConn
 
-local function GoTo(target, t, style, dir)
-	if ProgTween then
-		ProgTween:Cancel()
+local function SpringTo(target, response, damping)
+	spring.target = target
+	local w = 2 * math.pi / response
+	spring.k = w * w
+	spring.c = 2 * damping * w
+	if springConn then
+		return -- пружина уже идёт, просто меняем цель, скорость сохраняется
 	end
-	ProgTween = TweenService:Create(Prog, TweenInfo.new(t, style, dir), { Value = target })
-	ProgTween:Play()
-	return ProgTween
+	springConn = RunService.RenderStepped:Connect(function(dt)
+		dt = math.min(dt, 1 / 15)
+		local steps = math.max(1, math.ceil(dt * 120))
+		local h = dt / steps
+		for _ = 1, steps do
+			local a = spring.k * (spring.target - spring.x) - spring.c * spring.v
+			spring.v += a * h
+			spring.x += spring.v * h
+		end
+		local done = math.abs(spring.target - spring.x) < 0.0005 and math.abs(spring.v) < 0.01
+		if done then
+			spring.x, spring.v = spring.target, 0
+		end
+		Prog.Value = spring.x
+		if done then
+			springConn:Disconnect()
+			springConn = nil
+		end
+	end)
 end
 
 function Dar3x.Open()
-	if animating or Dar3x.IsOpen then
+	if Dar3x.IsOpen then
 		return
 	end
-	animating = true
 	Dar3x.IsOpen = true
 	Tween(Bar, 0.2, { Size = UDim2.fromOffset(BAR_W - 15, BAR_H), BackgroundTransparency = BAR_ACTIVE })
-	local tw = GoTo(1, 0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
-	tw.Completed:Connect(function()
-		animating = false
-	end)
+	SpringTo(1, 0.5, 0.86)
 end
 
 function Dar3x.Close()
-	if animating or not Dar3x.IsOpen then
+	if not Dar3x.IsOpen then
 		return
 	end
-	animating = true
 	Dar3x.IsOpen = false
 	Tween(Bar, 0.2, { Size = UDim2.fromOffset(BAR_W, BAR_H), BackgroundTransparency = BAR_IDLE })
-	local tw = GoTo(0, 0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.In)
-	tw.Completed:Connect(function()
-		animating = false
-	end)
+	SpringTo(0, 0.42, 1)
 end
 
 function Dar3x.Toggle()
@@ -1288,6 +1350,13 @@ Connect(Hit.MouseButton1Click, Dar3x.Toggle)
 -- Старт и выгрузка
 ----------------------------------------------------------------
 function Dar3x.Start()
+	-- Unload добавляем здесь, чтобы он был последней строкой в Settings после всех частей
+	if not Dar3x.UnloadAdded then
+		Dar3x.UnloadAdded = true
+		Settings:AddButton("Unload Dar3x", function()
+			Dar3x.Destroy()
+		end, "Полностью выгрузить клиент")
+	end
 	Dar3x.ShowPage("Modules")
 	Dar3x.Open()
 end
@@ -1300,10 +1369,11 @@ function Dar3x.Destroy()
 		end)
 	end
 	table.clear(Dar3x.Connections)
-	if ProgTween then
+	if springConn then
 		pcall(function()
-			ProgTween:Cancel()
+			springConn:Disconnect()
 		end)
+		springConn = nil
 	end
 	if Blur then
 		pcall(function()
